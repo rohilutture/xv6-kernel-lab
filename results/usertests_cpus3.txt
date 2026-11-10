@@ -1,0 +1,26 @@
+usertrap(): unexpected scause 0xf pid=6643
+            sepc=0x4a2e stval=0x3c014000
+usertrap(): unexpected scause 0xf pid=6644
+            sepc=0x4a2e stval=0x3d014000
+usertrap(): unexpected scause 0xf pid=6645
+            sepc=0x4a2e stval=0x3e014000
+usertrap(): unexpected scause 0xf pid=6646
+            sepc=0x4a2e stval=0x3f014000
+OK
+test lazy_copy: OK
+test lazy_copyinstr: OK
+test lazy_sbrk: OK
+test partial_write: OK
+test unlinkcwd: OK
+usertests slow tests starting
+test bigdir: OK
+test manywrites: OK
+test badwrite: OK
+test execout: OK
+test diskfull: balloc: out of blocks
+balloc: out of blocks
+OK
+test outofinodes: ialloc: no inodes
+OK
+ALL TESTS PASSED
+--- usertests cpus=3 wall=138s

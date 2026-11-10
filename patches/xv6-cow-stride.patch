@@ -1,0 +1,1204 @@
+diff --git a/Makefile b/Makefile
+index a26f3db..bdca504 100644
+--- a/Makefile
++++ b/Makefile
+@@ -151,6 +151,8 @@ UPROGS=\
+ 	$U/_forphan\
+ 	$U/_dorphan\
+ 	$U/_sync\
++	$U/_cowtest\
++	$U/_schedtest\
+ 
+ fs.img: mkfs/mkfs README $(UPROGS)
+ 	mkfs/mkfs fs.img README $(UPROGS)
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 0ae6896..2b5358f 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -59,6 +59,11 @@ void            ireclaim(int);
+ // kalloc.c
+ void*           kalloc(void);
+ void            kfree(void *);
++void            kref_inc(void *);
++int             kref_count(void *);
++uint64          kfreepages(void);
++int             cowfault(pagetable_t, uint64);
++extern uint64   cow_faults, cow_copies, cow_reuses;
+ void            kinit(void);
+ 
+ // log.c
+@@ -82,6 +87,10 @@ void            printkinit(void);
+ int             cpuid(void);
+ void            kexit(int);
+ int             kfork(void);
++void            schedinit(void);
++int             settickets(int, int);
++long            getcputicks(int);
++extern int      sched_policy;
+ int             growproc(int);
+ void            proc_mapstacks(pagetable_t);
+ pagetable_t     proc_pagetable(struct proc *);
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index 2fcec38..3c54787 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -1,6 +1,11 @@
+ // Physical memory allocator, for user processes,
+ // kernel stacks, page-table pages,
+ // and pipe buffers. Allocates whole 4096-byte pages.
++//
++// Pages are reference counted so that fork() can share them copy-on-write:
++// kalloc() returns a page with count 1, kref_inc() adds a sharer, and
++// kfree() drops one reference and only returns the page to the free list
++// when the count reaches zero. All counts are protected by kmem.lock.
+ 
+ #include "types.h"
+ #include "param.h"
+@@ -21,8 +26,14 @@ struct run {
+ struct {
+   struct spinlock lock;
+   struct run *freelist;
++  uint64 nfree; // pages on the free list, for memstat()
+ } kmem;
+ 
++// reference count per physical page, indexed from KERNBASE
++#define NPAGES ((PHYSTOP - KERNBASE) / PGSIZE)
++#define PGIDX(pa) (((uint64)(pa)-KERNBASE) / PGSIZE)
++static int refcnt[NPAGES];
++
+ void
+ kinit()
+ {
+@@ -35,14 +46,15 @@ freerange(void *pa_start, void *pa_end)
+ {
+   char *p;
+   p = (char *)PGROUNDUP((uint64)pa_start);
+-  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE)
++  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
++    refcnt[PGIDX(p)] = 1; // so the kfree() below brings it to 0 and frees it
+     kfree(p);
++  }
+ }
+ 
+-// Free the page of physical memory pointed at by pa,
+-// which normally should have been returned by a
+-// call to kalloc().  (The exception is when
+-// initializing the allocator; see kinit above.)
++// Drop one reference to the page of physical memory pointed at by pa.
++// The page is returned to the free list when the last reference goes.
++// pa must have come from kalloc() (or kinit).
+ void
+ kfree(void *pa)
+ {
+@@ -51,7 +63,16 @@ kfree(void *pa)
+   if (((uint64)pa % PGSIZE) != 0 || (char *)pa < end || (uint64)pa >= PHYSTOP)
+     panic("kfree");
+ 
+-  // Fill with junk to catch dangling refs.
++  acquire(&kmem.lock);
++  if (refcnt[PGIDX(pa)] < 1)
++    panic("kfree: refcount");
++  int left = --refcnt[PGIDX(pa)];
++  release(&kmem.lock);
++  if (left > 0)
++    return; // still shared
++
++  // Fill with junk to catch dangling refs. Safe outside the lock: no one
++  // references the page any more and it is not yet on the free list.
+   memset(pa, 1, PGSIZE);
+ 
+   r = (struct run *)pa;
+@@ -59,10 +80,11 @@ kfree(void *pa)
+   acquire(&kmem.lock);
+   r->next = kmem.freelist;
+   kmem.freelist = r;
++  kmem.nfree++;
+   release(&kmem.lock);
+ }
+ 
+-// Allocate one 4096-byte page of physical memory.
++// Allocate one 4096-byte page of physical memory (reference count 1).
+ // Returns a pointer that the kernel can use.
+ // Returns 0 if the memory cannot be allocated.
+ void *
+@@ -72,11 +94,47 @@ kalloc(void)
+ 
+   acquire(&kmem.lock);
+   r = kmem.freelist;
+-  if (r)
++  if (r) {
+     kmem.freelist = r->next;
++    kmem.nfree--;
++    if (refcnt[PGIDX(r)] != 0)
++      panic("kalloc: refcount");
++    refcnt[PGIDX(r)] = 1;
++  }
+   release(&kmem.lock);
+ 
+   if (r)
+     memset((char *)r, 5, PGSIZE); // fill with junk
+   return (void *)r;
+ }
++
++// Add a reference to an allocated page (a new sharer of it).
++void
++kref_inc(void *pa)
++{
++  acquire(&kmem.lock);
++  if (refcnt[PGIDX(pa)] < 1)
++    panic("kref_inc");
++  refcnt[PGIDX(pa)]++;
++  release(&kmem.lock);
++}
++
++// Current reference count of a page.
++int
++kref_count(void *pa)
++{
++  acquire(&kmem.lock);
++  int n = refcnt[PGIDX(pa)];
++  release(&kmem.lock);
++  return n;
++}
++
++// Number of free physical pages.
++uint64
++kfreepages(void)
++{
++  acquire(&kmem.lock);
++  uint64 n = kmem.nfree;
++  release(&kmem.lock);
++  return n;
++}
+diff --git a/kernel/param.h b/kernel/param.h
+index 1d69801..1016f89 100644
+--- a/kernel/param.h
++++ b/kernel/param.h
+@@ -12,3 +12,8 @@
+ #define FSSIZE      2000              // size of file system in blocks
+ #define MAXPATH     128               // maximum file path name
+ #define USERSTACK   1                 // user stack pages
++#define TIMER_INTERVAL 100000         // cycles between timer interrupts (10 MHz timebase => 10 ms; upstream xv6 uses 1000000 = 100 ms)
++#define DEFAULT_TICKETS 100           // stride scheduler weight of a new process
++#define STRIDE1     (1 << 20)         // stride = STRIDE1 / tickets
++#define SCHED_RR     0                // original round-robin scheduler
++#define SCHED_STRIDE 1                // proportional-share (stride) scheduler
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 31f23a3..24ec5c3 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -49,6 +49,8 @@ procinit(void)
+ {
+   struct proc *p;
+ 
++  schedinit();
++
+   initlock(&pid_lock, "nextpid");
+   initlock(&wait_lock, "wait_lock");
+   for (p = proc; p < &proc[NPROC]; p++) {
+@@ -124,6 +126,9 @@ allocproc(void)
+ found:
+   p->pid = allocpid();
+   p->state = USED;
++  p->tickets = DEFAULT_TICKETS;
++  p->pass = 0; // clamped up to the global virtual time when first scheduled
++  p->cputicks = 0;
+ 
+   // Allocate a trapframe page.
+   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+@@ -274,6 +279,7 @@ kfork(void)
+     return -1;
+   }
+   np->sz = p->sz;
++  np->tickets = p->tickets; // children inherit the parent's scheduling weight
+ 
+   // copy saved user registers.
+   *(np->trapframe) = *(p->trapframe);
+@@ -418,6 +424,85 @@ kwait(uint64 addr)
+   }
+ }
+ 
++// Scheduling policy: SCHED_RR (0) is the original xv6 round robin;
++// SCHED_STRIDE (1) is deterministic proportional share by tickets.
++// Changed at run time with schedctl().
++int sched_policy = SCHED_RR;
++
++// Stride scheduling (Waldspurger & Weihl): every process has a "pass" value and a
++// stride = STRIDE1 / tickets. The runnable process with the smallest pass runs for
++// one timer quantum and then its pass advances by its stride, so over time each
++// process gets CPU time proportional to its tickets. sched_vtime is the pass of the
++// most recently chosen process; a process that was asleep (or is new) is clamped up
++// to it so it cannot bank unbounded credit and then monopolize the CPU.
++static struct spinlock sched_lock;
++static uint64 sched_vtime;
++
++void
++schedinit(void)
++{
++  initlock(&sched_lock, "sched");
++}
++
++// Pick the RUNNABLE process with the smallest effective pass. Returns it with
++// its lock held and pass advanced, or 0 if none (or if another CPU took it first).
++static struct proc *
++pick_stride(void)
++{
++  static int rr_start; // rotating scan start so equal passes alternate fairly
++  struct proc *best = 0, *p;
++  uint64 vt = __atomic_load_n(&sched_vtime, __ATOMIC_RELAXED);
++  uint64 best_pass = ~0ull;
++  int start = __atomic_load_n(&rr_start, __ATOMIC_RELAXED);
++
++  for (int k = 0; k < NPROC; k++) {
++    p = &proc[(start + k) % NPROC];
++    acquire(&p->lock);
++    if (p->state == RUNNABLE) {
++      uint64 eff = p->pass < vt ? vt : p->pass;
++      if (eff < best_pass) {
++        best_pass = eff;
++        best = p;
++      }
++    }
++    release(&p->lock);
++  }
++  if (best == 0)
++    return 0;
++
++  acquire(&best->lock);
++  if (best->state != RUNNABLE) { // another CPU got it between scan and lock
++    release(&best->lock);
++    return 0;
++  }
++  acquire(&sched_lock);
++  if (best->pass < sched_vtime)
++    best->pass = sched_vtime;
++  sched_vtime = best->pass;
++  release(&sched_lock);
++  best->pass += STRIDE1 / best->tickets;
++  __atomic_store_n(&rr_start, (int)(best - proc + 1) % NPROC, __ATOMIC_RELAXED);
++  return best; // lock held
++}
++
++// Switch to p (lock held, RUNNABLE) until it yields, sleeps, or exits.
++static void
++run_proc(struct cpu *c, struct proc *p)
++{
++  // It is the process's job to release its lock and then reacquire it
++  // before jumping back to us.
++  p->state = RUNNING;
++  c->proc = p;
++  swtch(&c->context, &p->context);
++
++  // Don't re-enable interrupts on release.
++  mycpu()->intena = 0;
++
++  // Process is done running for now.
++  // It should have changed its p->state before coming back.
++  c->proc = 0;
++}
++
+ // Per-CPU process scheduler.
+ // Each CPU calls scheduler() after setting itself up.
+ // Scheduler never returns.  It loops, doing:
+@@ -442,25 +527,21 @@ scheduler(void)
+     intr_off();
+ 
+     int found = 0;
+-    for (p = proc; p < &proc[NPROC]; p++) {
+-      acquire(&p->lock);
+-      if (p->state == RUNNABLE) {
+-        // Switch to chosen process.  It is the process's job
+-        // to release its lock and then reacquire it
+-        // before jumping back to us.
+-        p->state = RUNNING;
+-        c->proc = p;
+-        swtch(&c->context, &p->context);
+-
+-        // Don't re-enable interrupts on release.
+-        mycpu()->intena = 0;
+-
+-        // Process is done running for now.
+-        // It should have changed its p->state before coming back.
+-        c->proc = 0;
++    if (sched_policy == SCHED_STRIDE) {
++      if ((p = pick_stride()) != 0) {
++        run_proc(c, p);
++        release(&p->lock);
+         found = 1;
+       }
+-      release(&p->lock);
++    } else {
++      for (p = proc; p < &proc[NPROC]; p++) {
++        acquire(&p->lock);
++        if (p->state == RUNNABLE) {
++          run_proc(c, p);
++          found = 1;
++        }
++        release(&p->lock);
++      }
+     }
+     if (found == 0) {
+       // nothing to run; stop running on this core until an interrupt.
+@@ -469,6 +550,48 @@ scheduler(void)
+   }
+ }
+ 
++// Give process pid (0 = the caller) a scheduling weight of n tickets.
++// Returns 0 on success, -1 if there is no such process.
++int
++settickets(int pid, int n)
++{
++  struct proc *p;
++
++  if (pid == 0)
++    pid = myproc()->pid;
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED && p->pid == pid) {
++      p->tickets = n;
++      release(&p->lock);
++      return 0;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
++// Timer ticks process pid (0 = the caller) has been running for; -1 if none.
++// Still readable after the process exits, until its parent wait()s for it.
++long
++getcputicks(int pid)
++{
++  struct proc *p;
++
++  if (pid == 0)
++    pid = myproc()->pid;
++  for (p = proc; p < &proc[NPROC]; p++) {
++    acquire(&p->lock);
++    if (p->state != UNUSED && p->pid == pid) {
++      long t = p->cputicks;
++      release(&p->lock);
++      return t;
++    }
++    release(&p->lock);
++  }
++  return -1;
++}
++
+ // Switch to scheduler.  Must hold only p->lock
+ // and have changed proc->state. Saves and restores
+ // intena because intena is a property of this
+diff --git a/kernel/proc.h b/kernel/proc.h
+index 5603697..36ab338 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -89,6 +89,11 @@ struct proc {
+   int xstate;           // Exit status to be returned to parent's wait
+   int pid;              // Process ID
+ 
++  // scheduling state, protected by p->lock
++  int tickets;      // proportional-share weight for the stride scheduler (default 100)
++  uint64 pass;      // stride scheduler "virtual time": the process with the smallest pass runs next
++  uint64 cputicks;  // timer ticks this process was running when they fired
++
+   // wait_lock must be held when using this:
+   struct proc *parent; // Parent process
+ 
+diff --git a/kernel/riscv.h b/kernel/riscv.h
+index 3e982ab..87a00c1 100644
+--- a/kernel/riscv.h
++++ b/kernel/riscv.h
+@@ -397,6 +397,7 @@ typedef uint64 *pagetable_t; // 512 PTEs
+ #define PTE_W (1L << 2)
+ #define PTE_X (1L << 3)
+ #define PTE_U (1L << 4) // user can access
++#define PTE_COW (1L << 8) // copy-on-write: page is shared read-only; first write copies it (uses a software-reserved PTE bit)
+ 
+ // shift a physical address to the right place for a PTE.
+ #define PA2PTE(pa) ((((uint64)pa) >> 12) << 10)
+diff --git a/kernel/start.c b/kernel/start.c
+index 62cce19..eaad0b4 100644
+--- a/kernel/start.c
++++ b/kernel/start.c
+@@ -62,5 +62,5 @@ timerinit()
+   w_mcounteren(r_mcounteren() | 2);
+ 
+   // ask for the very first timer interrupt.
+-  w_stimecmp(r_time() + 1000000);
++  w_stimecmp(r_time() + TIMER_INTERVAL);
+ }
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index 1800f20..95885fc 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -103,6 +103,10 @@ extern uint64 sys_link(void);
+ extern uint64 sys_mkdir(void);
+ extern uint64 sys_close(void);
+ extern uint64 sys_sync(void);
++extern uint64 sys_memstat(void);
++extern uint64 sys_settickets(void);
++extern uint64 sys_getcputicks(void);
++extern uint64 sys_schedctl(void);
+ 
+ // An array mapping syscall numbers from syscall.h
+ // to the function that handles the system call.
+@@ -130,6 +134,10 @@ static uint64 (*syscalls[])(void) = {
+   [SYS_mkdir]   = sys_mkdir,
+   [SYS_close]   = sys_close,
+   [SYS_sync]    = sys_sync,
++  [SYS_memstat] = sys_memstat,
++  [SYS_settickets] = sys_settickets,
++  [SYS_getcputicks] = sys_getcputicks,
++  [SYS_schedctl] = sys_schedctl,
+   // clang-format on
+ };
+ 
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index 5a4a39f..13e857e 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -21,3 +21,7 @@
+ #define SYS_mkdir  20
+ #define SYS_close  21
+ #define SYS_sync   22
++#define SYS_memstat 23
++#define SYS_settickets 24
++#define SYS_getcputicks 25
++#define SYS_schedctl 26
+diff --git a/kernel/sysproc.c b/kernel/sysproc.c
+index cd25557..3df3304 100644
+--- a/kernel/sysproc.c
++++ b/kernel/sysproc.c
+@@ -100,6 +100,58 @@ sys_kill(void)
+ 
+ // return how many clock tick interrupts have occurred
+ // since start.
++// memstat(which): kernel memory / copy-on-write counters for tests (see user.h).
++uint64
++sys_memstat(void)
++{
++  int which;
++
++  argint(0, &which);
++  switch (which) {
++  case 0: return kfreepages();
++  case 1: return cow_faults;
++  case 2: return cow_copies;
++  case 3: return cow_reuses;
++  default: return -1;
++  }
++}
++
++// settickets(pid, n): scheduling weight for the stride scheduler.
++uint64
++sys_settickets(void)
++{
++  int pid, n;
++
++  argint(0, &pid);
++  argint(1, &n);
++  if (n < 1 || n > 10000)
++    return -1;
++  return settickets(pid, n);
++}
++
++// getcputicks(pid): timer ticks the process has been running.
++uint64
++sys_getcputicks(void)
++{
++  int pid;
++
++  argint(0, &pid);
++  return getcputicks(pid);
++}
++
++// schedctl(policy): switch between round robin (0) and stride scheduling (1).
++uint64
++sys_schedctl(void)
++{
++  int policy;
++
++  argint(0, &policy);
++  if (policy != SCHED_RR && policy != SCHED_STRIDE)
++    return -1;
++  sched_policy = policy;
++  return 0;
++}
++
+ uint64
+ sys_uptime(void)
+ {
+diff --git a/kernel/trap.c b/kernel/trap.c
+index 00e99bc..b32568f 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -68,6 +68,8 @@ usertrap(void)
+     syscall();
+   } else if ((which_dev = devintr()) != 0) {
+     // ok
++  } else if (r_scause() == 15 && cowfault(p->pagetable, r_stval()) == 0) {
++    // store to a copy-on-write page: now private and writable
+   } else if ((r_scause() == 15 || r_scause() == 13) &&
+              vmfault(p->pagetable, p->sz, r_stval(),
+                      (r_scause() == 13) ? 1 : 0) != 0) {
+@@ -82,8 +84,12 @@ usertrap(void)
+     kexit(-1);
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2)
++  if (which_dev == 2) {
++    acquire(&p->lock);
++    p->cputicks++; // charge this tick to the process that was running
++    release(&p->lock);
+     yield();
++  }
+ 
+   prepare_return();
+ 
+@@ -154,8 +160,13 @@ kerneltrap()
+   }
+ 
+   // give up the CPU if this is a timer interrupt.
+-  if (which_dev == 2 && myproc() != 0)
++  if (which_dev == 2 && myproc() != 0) {
++    struct proc *p = myproc();
++    acquire(&p->lock);
++    p->cputicks++;
++    release(&p->lock);
+     yield();
++  }
+ 
+   // the yield() may have caused some traps to occur,
+   // so restore trap registers for use by kernelvec.S's sepc instruction.
+@@ -174,9 +185,8 @@ clockintr()
+   }
+ 
+   // ask for the next timer interrupt. this also clears
+-  // the interrupt request. 1000000 is about a tenth
+-  // of a second.
+-  w_stimecmp(r_time() + 1000000);
++  // the interrupt request. TIMER_INTERVAL (param.h) is 10 ms.
++  w_stimecmp(r_time() + TIMER_INTERVAL);
+ }
+ 
+ // check if it's an external interrupt or software interrupt,
+diff --git a/kernel/vm.c b/kernel/vm.c
+index f50650b..14b0f30 100644
+--- a/kernel/vm.c
++++ b/kernel/vm.c
+@@ -289,19 +289,23 @@ uvmfree(pagetable_t pagetable, uint64 sz)
+   freewalk(pagetable);
+ }
+ 
+-// Given a parent process's page table, copy
+-// its memory into a child's page table.
+-// Copies both the page table and the
+-// physical memory.
+-// returns 0 on success, -1 on failure.
+-// frees any allocated pages on failure.
++// Copy-on-write statistics, read through the memstat() system call.
++uint64 cow_faults;  // write faults resolved by cowfault()
++uint64 cow_copies;  // ...that had to allocate and copy a page
++uint64 cow_reuses;  // ...that found the page unshared and just made it writable
++
++// Given a parent process's page table, make the child share the parent's
++// memory copy-on-write: no data is copied. Writable pages are marked
++// read-only + PTE_COW in BOTH page tables, and the physical page gets one more
++// reference. The first write by either process takes a page fault that
++// cowfault() resolves. Read-only pages (text) are simply shared.
++// returns 0 on success, -1 on failure (when a page-table page can't be allocated).
+ int
+ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+ {
+   pte_t *pte;
+   uint64 pa, i;
+   uint flags;
+-  char *mem;
+ 
+   for (i = 0; i < sz; i += PGSIZE) {
+     if ((pte = walk(old, i, 0)) == 0)
+@@ -309,22 +313,61 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
+     if ((*pte & PTE_V) == 0)
+       continue; // physical page hasn't been allocated
+     pa = PTE2PA(*pte);
++    if (*pte & PTE_W)
++      *pte = (*pte & ~PTE_W) | PTE_COW; // parent loses write access too
+     flags = PTE_FLAGS(*pte);
+-    if ((mem = kalloc()) == 0)
+-      goto err;
+-    memmove(mem, (char *)pa, PGSIZE);
+-    if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
+-      kfree(mem);
++    if (mappages(new, i, PGSIZE, pa, flags) != 0)
+       goto err;
+-    }
++    kref_inc((void *)pa);
+   }
++  sfence_vma(); // the parent's PTEs changed: drop any stale writable TLB entries
+   return 0;
+ 
+ err:
+-  uvmunmap(new, 0, i / PGSIZE, 1);
++  uvmunmap(new, 0, i / PGSIZE, 1); // drops the references taken so far
++  sfence_vma();
+   return -1;
+ }
+ 
++// Resolve a write fault on a copy-on-write page at user virtual address va.
++// If other processes still share the page, copy it into a fresh private page;
++// if this is the last reference, just make it writable again.
++// Returns 0 if the fault was a COW fault and is now fixed, -1 otherwise
++// (not a COW page, or out of memory).
++int
++cowfault(pagetable_t pagetable, uint64 va)
++{
++  pte_t *pte;
++  uint64 pa;
++  char *mem;
++
++  if (va >= MAXVA)
++    return -1;
++  va = PGROUNDDOWN(va);
++  if ((pte = walk(pagetable, va, 0)) == 0)
++    return -1;
++  if ((*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 || (*pte & PTE_COW) == 0)
++    return -1;
++
++  __sync_fetch_and_add(&cow_faults, 1);
++  pa = PTE2PA(*pte);
++  if (kref_count((void *)pa) == 1) {
++    // sole owner (the other sharers have exited or already copied)
++    *pte = (*pte | PTE_W) & ~PTE_COW;
++    __sync_fetch_and_add(&cow_reuses, 1);
++    sfence_vma();
++    return 0;
++  }
++  if ((mem = kalloc()) == 0)
++    return -1;
++  memmove(mem, (char *)pa, PGSIZE);
++  *pte = PA2PTE(mem) | ((PTE_FLAGS(*pte) | PTE_W) & ~PTE_COW);
++  kfree((void *)pa); // drop this process's reference to the shared page
++  __sync_fetch_and_add(&cow_copies, 1);
++  sfence_vma();
++  return 0;
++}
++
+ // mark a PTE invalid for user access.
+ // used by exec for the user stack guard page.
+ void
+@@ -360,9 +403,14 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
+     }
+ 
+     pte = walk(pagetable, va0, 0);
+-    // forbid copyout over read-only user text pages.
+-    if ((*pte & PTE_W) == 0)
+-      return -1;
++    if ((*pte & PTE_W) == 0) {
++      // the kernel writes user memory directly (no hardware fault), so a
++      // copy-on-write page must be resolved here, before the write.
++      if ((*pte & PTE_COW) == 0 || cowfault(pagetable, va0) != 0)
++        return -1; // genuinely read-only (e.g. text), or out of memory
++      pte = walk(pagetable, va0, 0);
++      pa0 = PTE2PA(*pte); // the page may have moved
++    }
+ 
+     n = PGSIZE - (dstva - va0);
+     if (n > len)
+diff --git a/user/cowtest.c b/user/cowtest.c
+new file mode 100644
+index 0000000..856f6bb
+--- /dev/null
++++ b/user/cowtest.c
+@@ -0,0 +1,375 @@
++// Tests for copy-on-write fork. Prints "PASS <name>" / "FAIL <name> ..." per test and a final summary line.
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define PG 4096
++
++static int fails;
++int main(void);
++
++static void
++check(int ok, char *name)
++{
++  if (ok) {
++    printf("PASS %s\n", name);
++  } else {
++    printf("FAIL %s\n", name);
++    fails++;
++  }
++}
++
++static int
++child_status(int pid)
++{
++  int st = -999;
++  int w = wait(&st);
++  return w == pid ? st : -998;
++}
++
++// Parent and child must see independent memory after fork, including after both write.
++static void
++t_isolation(void)
++{
++  int n = 64;
++  char *buf = sbrk(n * PG);
++  // all values stay below 128 so plain (signed) char comparisons are exact
++  for (int i = 0; i < n; i++) {
++    buf[i * PG] = i + 1;
++    buf[i * PG + PG - 1] = 60 + i;
++  }
++  int pid = fork();
++  if (pid == 0) {
++    for (int i = 0; i < n; i++)
++      if (buf[i * PG] != i + 1 || buf[i * PG + PG - 1] != 60 + i)
++        exit(1); // must inherit the parent's data
++    for (int i = 0; i < n; i += 2)
++      buf[i * PG] = 77;
++    for (int i = 0; i < n; i++) {
++      char want = (i % 2 == 0) ? 77 : i + 1;
++      if (buf[i * PG] != want || buf[i * PG + PG - 1] != 60 + i)
++        exit(2);
++    }
++    exit(0);
++  }
++  check(child_status(pid) == 0, "child sees parent data and its own writes");
++  int ok = 1;
++  for (int i = 0; i < n; i++)
++    if (buf[i * PG] != i + 1 || buf[i * PG + PG - 1] != 60 + i)
++      ok = 0;
++  check(ok, "parent unaffected by child writes");
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = i + 50;
++  ok = 1;
++  for (int i = 0; i < n; i++)
++    if (buf[i * PG] != i + 50)
++      ok = 0;
++  check(ok, "parent can still write its pages after fork");
++  sbrk(-n * PG);
++}
++
++// fork must not copy data pages: with 256 resident pages, the child costs far fewer than 256 pages,
++// and everything comes back when the child exits.
++static void
++t_memory_sharing(void)
++{
++  int n = 256;
++  char *buf = sbrk(n * PG);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = 1;
++  int p[2], q[2];
++  pipe(p);
++  pipe(q);
++  long before = memstat(MS_FREEPAGES);
++  int pid = fork();
++  if (pid == 0) {
++    char c;
++    write(q[1], "r", 1); // tell the parent we are alive
++    read(p[0], &c, 1);   // block until released
++    exit(0);
++  }
++  char c;
++  read(q[0], &c, 1);
++  long used = before - memstat(MS_FREEPAGES);
++  printf("     fork of a %d-page heap used %ld pages\n", n, used);
++  check(used < 40, "fork shares data pages (uses < 40 pages, not 256+)");
++  write(p[1], "g", 1);
++  check(child_status(pid) == 0, "sharing child exits cleanly");
++  long after = memstat(MS_FREEPAGES);
++  check(after == before, "all memory returned after the child exits");
++  sbrk(-n * PG);
++  close(p[0]); close(p[1]); close(q[0]); close(q[1]);
++}
++
++// A child that touches k pages causes about k copies; afterwards the parent's pages are unshared,
++// so its writes just flip the page writable again (reuse) with no more copies.
++static void
++t_copy_only_touched(void)
++{
++  int n = 128, k = 10;
++  char *buf = sbrk(n * PG);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = 1;
++  long c0 = memstat(MS_COW_COPIES), r0 = memstat(MS_COW_REUSES);
++  int pid = fork();
++  if (pid == 0) {
++    for (int i = 0; i < k; i++)
++      buf[i * PG] = 2;
++    exit(0);
++  }
++  check(child_status(pid) == 0, "toucher child exits cleanly");
++  long copies = memstat(MS_COW_COPIES) - c0;
++  printf("     child touched %d heap pages -> %ld page copies (stack/data add a few)\n", k, copies);
++  check(copies >= k && copies <= k + 6, "child copies about as many pages as it touches");
++  long c1 = memstat(MS_COW_COPIES);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = 3;
++  long extra_copies = memstat(MS_COW_COPIES) - c1;
++  long reuses = memstat(MS_COW_REUSES) - r0;
++  check(extra_copies == 0, "parent writes after child exit need no copies");
++  check(reuses >= n, "parent writes are served by making the page writable in place");
++  sbrk(-n * PG);
++}
++
++// The kernel writes user memory directly (read(), pipes): it must resolve COW pages itself.
++static void
++t_kernel_write_into_cow_page(void)
++{
++  char *buf = sbrk(PG);
++  memset(buf, 'A', PG);
++  int toc[2], top[2], data[2];
++  pipe(toc);
++  pipe(top);
++  pipe(data);
++  int pid = fork();
++  if (pid == 0) {
++    char c;
++    read(toc[0], &c, 1); // wait until the parent has done its read()
++    int ok = buf[0] == 'A' && buf[1] == 'A' && buf[2] == 'A' && buf[3] == 'A' && buf[PG - 1] == 'A';
++    write(top[1], ok ? "y" : "n", 1);
++    exit(0);
++  }
++  write(data[1], "BBBB", 4);
++  int got = read(data[0], buf, 4); // kernel copyout into a page shared with the child
++  check(got == 4 && buf[0] == 'B' && buf[3] == 'B' && buf[4] == 'A', "kernel read() into a COW page lands in the parent");
++  write(toc[1], "g", 1);
++  char r = 0;
++  read(top[0], &r, 1);
++  check(r == 'y', "child's copy of that page is untouched by the kernel write");
++  check(child_status(pid) == 0, "reader child exits cleanly");
++  sbrk(-PG);
++}
++
++// A process tree: every process writes its own marker and must never see another's.
++static int chain_fail;
++static char *chain_buf;
++
++// The process created at `depth` writes marker 'a'+depth on page depth+1, then forks the next level.
++// What it must see afterwards: page 0 = 'O'; pages 1..depth+1 = its ancestors' and its own markers (written
++// before the forks that created its descendants); pages beyond that = 'O' (descendants' writes are invisible).
++static void
++chain(int depth, int maxd)
++{
++  if (depth == maxd)
++    return;
++  int pid = fork();
++  if (pid == 0) {
++    chain_buf[(depth + 1) * PG] = 'a' + depth;
++    chain(depth + 1, maxd);
++    for (int i = 0; i < 8; i++) {
++      char want = (i >= 1 && i <= depth + 1) ? 'a' + (i - 1) : 'O';
++      if (chain_buf[i * PG] != want)
++        exit(3);
++    }
++    exit(0);
++  }
++  if (child_status(pid) != 0)
++    chain_fail = 1;
++}
++
++static void
++t_fork_chain(void)
++{
++  chain_buf = sbrk(8 * PG);
++  for (int i = 0; i < 8; i++)
++    chain_buf[i * PG] = 'O'; // original
++  chain(0, 5);
++  check(chain_fail == 0, "nested forks keep their memory isolated");
++  int ok = 1;
++  for (int i = 0; i < 8; i++)
++    if (chain_buf[i * PG] != 'O')
++      ok = 0;
++  check(ok, "root process memory intact after the whole tree ran");
++  sbrk(-8 * PG);
++}
++
++// Global (data/bss) and stack pages are copy-on-write too.
++static char g_data[PG * 2] = {1};
++static void
++t_data_and_stack(void)
++{
++  char local[256];
++  memset(local, 'L', sizeof local);
++  g_data[5] = 'G';
++  int pid = fork();
++  if (pid == 0) {
++    g_data[5] = 'g';
++    local[10] = 'l';
++    if (g_data[5] != 'g' || local[10] != 'l')
++      exit(1);
++    exit(0);
++  }
++  check(child_status(pid) == 0, "child writes to .data/.bss and its stack");
++  check(g_data[5] == 'G' && local[10] == 'L', ".data/.bss and stack unchanged in the parent");
++}
++
++// Writing to read-only text must kill the process, not be treated as copy-on-write.
++static void
++t_text_is_not_cow(void)
++{
++  int pid = fork();
++  if (pid == 0) {
++    char *text = (char *)main;
++    *text = 0; // store to a read-only, executable page
++    exit(0);   // not reached
++  }
++  check(child_status(pid) == -1, "store to read-only text kills the process");
++}
++
++// Lazy allocation + COW: untouched lazy pages stay unallocated across fork and are allocated on demand in the child.
++static void
++t_lazy_and_cow(void)
++{
++  int n = 64;
++  char *lz = sbrklazy(n * PG);
++  long f0 = memstat(MS_FREEPAGES);
++  for (int i = 0; i < 10; i++)
++    lz[i * PG] = 9; // touch 10 pages in the parent
++  long used = f0 - memstat(MS_FREEPAGES);
++  check(used >= 10 && used <= 14, "lazy pages are allocated only when touched");
++  int pid = fork();
++  if (pid == 0) {
++    char fresh = lz[20 * PG]; // never touched by the parent: demand-allocated, zero filled
++    char inherited = lz[3 * PG];
++    lz[3 * PG] = 5; // COW copy
++    exit(fresh == 0 && inherited == 9 && lz[3 * PG] == 5 ? 0 : 1);
++  }
++  check(child_status(pid) == 0, "child demand-allocates untouched lazy pages and COWs inherited ones");
++  check(lz[3 * PG] == 9, "parent's lazily allocated page unchanged");
++  sbrk(-n * PG);
++}
++
++// Shrinking the heap in the child must only drop the child's references.
++static void
++t_sbrk_shrink(void)
++{
++  int n = 32;
++  char *buf = sbrk(n * PG);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = i + 1;
++  int pid = fork();
++  if (pid == 0) {
++    sbrk(-n * PG);
++    exit(0);
++  }
++  check(child_status(pid) == 0, "child shrinks a shared heap");
++  int ok = 1;
++  for (int i = 0; i < n; i++)
++    if (buf[i * PG] != i + 1)
++      ok = 0;
++  check(ok, "parent's heap intact after child shrank its own");
++  sbrk(-n * PG);
++}
++
++// Many short-lived forking children: no leaks, no corruption, no panic.
++static void
++t_stress(void)
++{
++  int n = 64;
++  char *buf = sbrk(n * PG);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = i;
++  long before = memstat(MS_FREEPAGES);
++  int bad = 0;
++  for (int it = 0; it < 300; it++) {
++    int pid = fork();
++    if (pid == 0) {
++      for (int k = 0; k < 5; k++)
++        buf[((it * 7 + k * 13) % n) * PG] = 0xEE;
++      exit(0);
++    }
++    if (child_status(pid) != 0)
++      bad = 1;
++  }
++  int ok = 1;
++  for (int i = 0; i < n; i++)
++    if (buf[i * PG] != i)
++      ok = 0;
++  check(bad == 0 && ok, "300 fork/write/exit cycles leave the parent intact");
++  check(memstat(MS_FREEPAGES) == before, "no pages leaked across 300 cycles");
++  sbrk(-n * PG);
++}
++
++// Several children hammer the same shared pages at once (meaningful with CPUS > 1): refcount races show up as
++// corruption, lost updates, a panic in kfree, or a leak.
++static void
++t_concurrent_writers(void)
++{
++  int n = 32, kids = 6;
++  char *buf = sbrk(n * PG);
++  for (int i = 0; i < n; i++)
++    buf[i * PG] = 0;
++  long before = memstat(MS_FREEPAGES);
++  int pids[8];
++  for (int c = 0; c < kids; c++) {
++    pids[c] = fork();
++    if (pids[c] == 0) {
++      for (int round = 0; round < 40; round++) {
++        for (int i = 0; i < n; i++)
++          buf[i * PG + c] = round; // each child owns a distinct byte in every page
++        for (int i = 0; i < n; i++)
++          if (buf[i * PG + c] != round)
++            exit(1);
++        if (round % 8 == 0)
++          pause(0);
++      }
++      exit(0);
++    }
++  }
++  int ok = 1;
++  for (int c = 0; c < kids; c++) { // wait() returns whichever child exits first, so accept any order
++    int st = -999;
++    if (wait(&st) < 0 || st != 0)
++      ok = 0;
++  }
++  check(ok, "concurrent writers never see each other's data");
++  int clean = 1;
++  for (int i = 0; i < n; i++)
++    for (int c = 0; c < kids; c++)
++      if (buf[i * PG + c] != 0)
++        clean = 0;
++  check(clean, "parent unaffected by concurrent writers");
++  check(memstat(MS_FREEPAGES) == before, "no pages leaked by concurrent writers");
++  sbrk(-n * PG);
++}
++
++int
++main(void)
++{
++  t_isolation();
++  t_memory_sharing();
++  t_copy_only_touched();
++  t_kernel_write_into_cow_page();
++  t_fork_chain();
++  t_data_and_stack();
++  t_text_is_not_cow();
++  t_lazy_and_cow();
++  t_sbrk_shrink();
++  t_stress();
++  t_concurrent_writers();
++  if (fails == 0)
++    printf("cowtest: ALL PASSED\n");
++  else
++    printf("cowtest: %d FAILED\n", fails);
++  exit(fails != 0);
++}
+diff --git a/user/schedtest.c b/user/schedtest.c
+new file mode 100644
+index 0000000..f159ba3
+--- /dev/null
++++ b/user/schedtest.c
+@@ -0,0 +1,75 @@
++// Fairness test for the scheduler.
++//   schedtest [policy] [duration_ticks]       policy: 0 = round robin (original), 1 = stride (default)
++// Forks three CPU-bound children with 10/20/40 tickets, lets them compete for `duration` timer ticks
++// (10 ms each), and reports how many ticks each actually got. Run it on a single CPU (make CPUS=1): with
++// several CPUs the children simply run in parallel and there is nothing to share.
++#include "kernel/types.h"
++#include "kernel/stat.h"
++#include "user/user.h"
++
++#define NKIDS 3
++
++static int
++absdiff(int a, int b)
++{
++  return a > b ? a - b : b - a;
++}
++
++int
++main(int argc, char *argv[])
++{
++  int policy = argc > 1 ? atoi(argv[1]) : SCHED_STRIDE;
++  int duration = argc > 2 ? atoi(argv[2]) : 300;
++  int weights[NKIDS] = {10, 20, 40};
++  int pids[NKIDS];
++  int fds[NKIDS][2];
++
++  if (schedctl(policy) < 0) {
++    printf("schedtest: bad policy %d\n", policy);
++    exit(1);
++  }
++  int start = uptime();
++  for (int i = 0; i < NKIDS; i++) {
++    pipe(fds[i]);
++    pids[i] = fork();
++    if (pids[i] == 0) {
++      volatile long x = 0;
++      for (;;) {
++        for (int k = 0; k < 5000; k++)
++          x += k; // burn CPU
++        if (uptime() - start >= duration)
++          break;
++      }
++      long t = getcputicks(0);
++      write(fds[i][1], &t, sizeof t);
++      exit(0);
++    }
++    // set the weight right away: the child cannot have run yet on a single CPU
++    settickets(pids[i], weights[i]);
++  }
++
++  long ticks[NKIDS];
++  long total = 0, wtotal = 0;
++  for (int i = 0; i < NKIDS; i++) {
++    if (read(fds[i][0], &ticks[i], sizeof ticks[i]) != sizeof ticks[i])
++      ticks[i] = -1;
++    total += ticks[i];
++    wtotal += weights[i];
++  }
++  for (int i = 0; i < NKIDS; i++)
++    wait(0);
++
++  int max_err = 0;
++  for (int i = 0; i < NKIDS; i++) {
++    int share = total ? (int)(ticks[i] * 1000 / total) : 0;       // permille of all child CPU time
++    int expect = (int)(weights[i] * 1000 / wtotal);               // permille the weights entitle it to
++    int err = expect ? absdiff(share, expect) * 1000 / expect : 0; // relative error, permille
++    if (err > max_err)
++      max_err = err;
++    printf("child %d tickets %d cputicks %ld share %d.%d%% expected %d.%d%% rel_err %d.%d%%\n", i, weights[i], ticks[i],
++           share / 10, share % 10, expect / 10, expect % 10, err / 10, err % 10);
++  }
++  printf("FAIRNESS policy=%d total_ticks=%ld max_rel_err_permille=%d\n", policy, total, max_err);
++  schedctl(SCHED_RR);
++  exit(0);
++}
+diff --git a/user/user.h b/user/user.h
+index 29aad59..b0dbbdc 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -25,6 +25,19 @@ char *sys_sbrk(int, int);
+ int pause(int);
+ int uptime(void);
+ int sync(void);
++// memstat(which): MS_FREEPAGES free physical pages; MS_COW_FAULTS / MS_COW_COPIES / MS_COW_REUSES copy-on-write counters
++#define MS_FREEPAGES 0
++#define MS_COW_FAULTS 1
++#define MS_COW_COPIES 2
++#define MS_COW_REUSES 3
++long memstat(int which);
++// settickets(pid, n): give process pid a share of n tickets (pid 0 = self). getcputicks(pid): timer ticks pid has run.
++// schedctl(policy): SCHED_RR (0, the original round robin) or SCHED_STRIDE (1, proportional share by tickets).
++#define SCHED_RR 0
++#define SCHED_STRIDE 1
++int settickets(int pid, int n);
++long getcputicks(int pid);
++int schedctl(int policy);
+ 
+ // ulib.c
+ int stat(const char *, struct stat *);
+diff --git a/user/usys.pl b/user/usys.pl
+index 4d054e8..17d463a 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -43,3 +43,7 @@ entry("sbrk");
+ entry("pause");
+ entry("uptime");
+ entry("sync");
++entry("memstat");
++entry("settickets");
++entry("getcputicks");
++entry("schedctl");
